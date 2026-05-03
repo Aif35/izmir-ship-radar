@@ -3,7 +3,7 @@ const express = require('express');
 const cors = require('cors');
 
 const app = express();
-app.use(cors());
+app.use(cors({origin: '*'}));
 app.use(express.json());
 
 const API_KEY = process.env.AIS_API_KEY || '';
@@ -44,16 +44,12 @@ function startAISStream() {
         const matchedPort = PORTS.find(p => p.keywords.some(k => dest.includes(k)));
         if (matchedPort) {
           vessels[mmsi] = {
-            mmsi,
-            name: meta.ShipName || s.Name || '—',
-            imo: s.ImoNumber || '—',
-            destination: dest,
+            mmsi, name: meta.ShipName || s.Name || '—',
+            imo: s.ImoNumber || '—', destination: dest,
             matchedPort: matchedPort.name,
             eta: s.Eta ? `${s.Eta.Month}/${s.Eta.Day} ${s.Eta.Hour}:${String(s.Eta.Minute).padStart(2,'0')}` : '—',
-            type: s.Type || '—',
-            callsign: s.CallSign || '—',
-            lat: meta.latitude || '—',
-            lon: meta.longitude || '—',
+            type: s.Type || '—', callsign: s.CallSign || '—',
+            lat: meta.latitude || '—', lon: meta.longitude || '—',
             lastSeen: new Date().toISOString(),
           };
           console.log(`Yakalandı: ${vessels[mmsi].name} → ${dest}`);
@@ -77,20 +73,24 @@ function startAISStream() {
     setTimeout(startAISStream, 5000);
   });
 
-  ws.on('error', (err) => {
-    console.error('WS hata:', err.message);
-  });
+  ws.on('error', (err) => { console.error('WS hata:', err.message); });
 }
+
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Headers', '*');
+  next();
+});
 
 app.get('/vessels', (req, res) => {
   const list = Object.values(vessels).sort((a, b) => new Date(b.lastSeen) - new Date(a.lastSeen));
   res.json({ count: list.length, vessels: list, updatedAt: new Date().toISOString() });
 });
 
-app.get('/health', (req, res) => res.json({ status: 'ok' }));
+app.get('/health', (req, res) => res.json({ status: 'ok', vessels: Object.keys(vessels).length }));
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
+const PORT = process.env.PORT || 8080;
+app.listen(PORT, '0.0.0.0', () => {
   console.log(`Sunucu çalışıyor: ${PORT}`);
   startAISStream();
 });
