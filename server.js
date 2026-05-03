@@ -1,0 +1,96 @@
+const WebSocket = require('ws');
+const express = require('express');
+const cors = require('cors');
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+const API_KEY = process.env.AIS_API_KEY || '';
+
+const PORTS = [
+  { name: 'Aliağa / Nemrut', keywords: ['ALIAGA', 'NEMRUT', 'IZMIR ALIAGA', 'NEMRUT BAY'] },
+  { name: 'İzmir Alsancak', keywords: ['IZMIR', 'ALSANCAK', 'IZMIR PORT'] },
+  { name: 'Çeşme', keywords: ['CESME', 'ÇEŞME'] },
+  { name: 'Kuşadası', keywords: ['KUSADASI', 'KUŞADASI'] },
+];
+
+const AEGEAN_BBOX = [[35.5, 25.5], [39.5, 28.5]];
+
+let vessels = {};
+
+function startAISStream() {
+  const ws = new WebSocket('wss://stream.aisstream.io/v0/stream');
+
+  ws.on('open', () => {
+    console.log('AISstream bağlandı');
+    ws.send(JSON.stringify({
+      APIKey: API_KEY,
+      BoundingBoxes: [AEGEAN_BBOX],
+      FilterMessageTypes: ['PositionReport', 'ShipStaticData']
+    }));
+  });
+
+  ws.on('message', (data) => {
+    try {
+      const msg = JSON.parse(data);
+      const meta = msg.MetaData || {};
+      const mmsi = meta.MMSI_String || String(meta.MMSI || '');
+      if (!mmsi) return;
+
+      if (msg.MessageType === 'ShipStaticData') {
+        const s = msg.Message?.ShipStaticData || {};
+        const dest = (s.Destination || '').toUpperCase().trim();
+        const matchedPort = PORTS.find(p => p.keywords.some(k => dest.includes(k)));
+        if (matchedPort) {
+          vessels[mmsi] = {
+            mmsi,
+            name: meta.ShipName || s.Name || '—',
+            imo: s.ImoNumber || '—',
+            destination: dest,
+            matchedPort: matchedPort.name,
+            eta: s.Eta ? `${s.Eta.Month}/${s.Eta.Day} ${s.Eta.Hour}:${String(s.Eta.Minute).padStart(2,'0')}` : '—',
+            type: s.Type || '—',
+            callsign: s.CallSign || '—',
+            lat: meta.latitude || '—',
+            lon: meta.longitude || '—',
+            lastSeen: new Date().toISOString(),
+          };
+          console.log(`Yakalandı: ${vessels[mmsi].name} → ${dest}`);
+        }
+      }
+
+      if (msg.MessageType === 'PositionReport') {
+        const p = msg.Message?.PositionReport || {};
+        if (vessels[mmsi]) {
+          vessels[mmsi].lat = p.Latitude || vessels[mmsi].lat;
+          vessels[mmsi].lon = p.Longitude || vessels[mmsi].lon;
+          vessels[mmsi].speed = p.Sog || '—';
+          vessels[mmsi].lastSeen = new Date().toISOString();
+        }
+      }
+    } catch (e) {}
+  });
+
+  ws.on('close', () => {
+    console.log('Bağlantı kesildi, 5sn sonra yeniden bağlanıyor...');
+    setTimeout(startAISStream, 5000);
+  });
+
+  ws.on('error', (err) => {
+    console.error('WS hata:', err.message);
+  });
+}
+
+app.get('/vessels', (req, res) => {
+  const list = Object.values(vessels).sort((a, b) => new Date(b.lastSeen) - new Date(a.lastSeen));
+  res.json({ count: list.length, vessels: list, updatedAt: new Date().toISOString() });
+});
+
+app.get('/health', (req, res) => res.json({ status: 'ok' }));
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+  console.log(`Sunucu çalışıyor: ${PORT}`);
+  startAISStream();
+});
