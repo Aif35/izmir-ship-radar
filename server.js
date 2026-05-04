@@ -1,108 +1,25 @@
-const WebSocket = require('ws');
 const express = require('express');
 const cors = require('cors');
+const https = require('https');
 
 const app = express();
 app.use(cors({origin: '*'}));
 app.use(express.json());
 
-const API_KEY = process.env.AIS_API_KEY || '';
+const VF_API_KEY = process.env.VF_API_KEY || '';
 
-const PORTS = [
-  { name: 'Aliağa / Nemrut', keywords: [
-    'ALIAGA','ALIAĞA','NEMRUT','NEMRUT BAY','NEMRUT ANCH',
-    'IZMIR ALIAGA','TR ALI','TRAL','ALIAG','NEMRUT B',
-    'NEMRUT BAY TUR','TR ALIAGA','PETKIM','PETRAS',
-    'TUPRAS','TÜPRAŞ','TUPRAS ALIAGA'
-  ]},
-  { name: 'İzmir', keywords: [
-    'IZMIR','İZMIR','ALSANCAK','IZMIR PORT','IZMIR ALSANCAK',
-    'TR IZM','TRIZM','IZMIR TURKEY','IZMIR CONTAINER',
-    'IZMIR ANCH','IZMIR TUR'
-  ]},
-];
-
-// Sadece Aliağa ve İzmir civarı — dar bounding box
-const AEGEAN_BBOX = [[37.5, 26.0], [39.5, 28.0]];
-
-let vessels = {};
-
-function isRelevantVessel(dest) {
-  if (!dest) return false;
-  const d = dest.toUpperCase().trim();
-  // Yat ve tekne filtresi — bunları atla
-  const skipWords = ['MARINA','YACHT','BODRUM','MARMARIS','CESME PORT MARINA',
-    'CESME MARINA','KUSADASI MARINA','ANTALYA','FETHIYE','GOCEK','KAS '];
-  if (skipWords.some(w => d.includes(w))) return false;
-  return PORTS.some(p => p.keywords.some(k => d.includes(k)));
-}
-
-function startAISStream() {
-  const ws = new WebSocket('wss://stream.aisstream.io/v0/stream');
-
-  ws.on('open', () => {
-    console.log('AISstream bağlandı');
-    ws.send(JSON.stringify({
-      APIKey: API_KEY,
-      BoundingBoxes: [AEGEAN_BBOX],
-      FilterMessageTypes: ['PositionReport', 'ShipStaticData']
-    }));
+function fetchExpectedArrivals(locode, interval) {
+  return new Promise((resolve, reject) => {
+    const url = `https://api.vesselfinder.com/expectedarrivals?userkey=${VF_API_KEY}&locode=${locode}&interval=${interval}&extradata=master`;
+    https.get(url, (res) => {
+      let data = '';
+      res.on('data', chunk => data += chunk);
+      res.on('end', () => {
+        try { resolve(JSON.parse(data)); }
+        catch(e) { reject(e); }
+      });
+    }).on('error', reject);
   });
-
-  ws.on('message', (data) => {
-    try {
-      const msg = JSON.parse(data);
-      const meta = msg.MetaData || {};
-      const mmsi = meta.MMSI_String || String(meta.MMSI || '');
-      if (!mmsi) return;
-
-      if (msg.MessageType === 'ShipStaticData') {
-        const s = msg.Message?.ShipStaticData || {};
-        const dest = (s.Destination || '').toUpperCase().trim();
-        const shipType = s.Type || 0;
-
-        // Yat filtresi — tip 36 ve 37 pleasure craft, 30 fishing
-        if ([36, 37, 30].includes(shipType)) return;
-
-        const matchedPort = PORTS.find(p => p.keywords.some(k => dest.includes(k)));
-
-        if (matchedPort && isRelevantVessel(dest)) {
-          vessels[mmsi] = {
-            mmsi,
-            name: meta.ShipName || s.Name || '—',
-            imo: s.ImoNumber || '—',
-            destination: dest,
-            matchedPort: matchedPort.name,
-            eta: s.Eta ? `${s.Eta.Month}/${s.Eta.Day} ${s.Eta.Hour}:${String(s.Eta.Minute).padStart(2,'0')}` : '—',
-            type: s.Type || '—',
-            callsign: s.CallSign || '—',
-            draught: s.MaximumStaticDraught || '—',
-            lat: meta.latitude || '—',
-            lon: meta.longitude || '—',
-            lastSeen: new Date().toISOString(),
-          };
-          console.log(`✅ Yakalandı: ${vessels[mmsi].name} → ${dest} (${matchedPort.name})`);
-        }
-      }
-
-      if (msg.MessageType === 'PositionReport') {
-        const p = msg.Message?.PositionReport || {};
-        if (vessels[mmsi]) {
-          vessels[mmsi].lat = p.Latitude || vessels[mmsi].lat;
-          vessels[mmsi].lon = p.Longitude || vessels[mmsi].lon;
-          vessels[mmsi].speed = p.Sog ? p.Sog.toFixed(1) : '—';
-          vessels[mmsi].lastSeen = new Date().toISOString();
-        }
-      }
-    } catch (e) {}
-  });
-
-  ws.on('close', () => {
-    console.log('Bağlantı kesildi, 5sn sonra yeniden bağlanıyor...');
-    setTimeout(startAISStream, 5000);
-  });
-
-  ws.on('error', (err) => { console.error('WS hata:', err.message); });
 }
 
 app.use((req, res, next) => {
@@ -111,15 +28,61 @@ app.use((req, res, next) => {
   next();
 });
 
-app.get('/vessels', (req, res) => {
-  const list = Object.values(vessels).sort((a, b) => new Date(b.lastSeen) - new Date(a.lastSeen));
-  res.json({ count: list.length, vessels: list, updatedAt: new Date().toISOString() });
+app.get('/vessels', async (req, res) => {
+  try {
+    const interval = 10080; // 7 gün = 10080 dakika
+
+    // Aliağa ve İzmir'i paralel çek
+    const [aliaga, izmir] = await Promise.all([
+      fetchExpectedArrivals('TRALI', interval),
+      fetchExpectedArrivals('TRIZM', interval)
+    ]);
+
+    const processVessels = (data, portName) => {
+      if (!Array.isArray(data)) return [];
+      return data.map(v => {
+        const ais = v.AIS || {};
+        const master = v.MASTER || {};
+        return {
+          mmsi: ais.MMSI || '—',
+          name: ais.NAME || '—',
+          imo: master.IMO || ais.IMO || '—',
+          destination: ais.DESTINATION || '—',
+          matchedPort: portName,
+          eta: ais.ETA || '—',
+          type: master.TYPE_NAME || ais.TYPE || '—',
+          flag: master.FLAG || ais.FLAG || '—',
+          manager: master.MANAGER || '—',
+          callsign: ais.CALLSIGN || '—',
+          draught: ais.DRAUGHT || '—',
+          speed: ais.SPEED || '—',
+          lat: ais.LAT || '—',
+          lon: ais.LNG || '—',
+          lastSeen: new Date().toISOString(),
+        };
+      });
+    };
+
+    const aliagaList = processVessels(aliaga, 'Aliağa / Nemrut');
+    const izmirList = processVessels(izmir, 'İzmir');
+    const allVessels = [...aliagaList, ...izmirList];
+
+    console.log(`Aliağa: ${aliagaList.length} gemi, İzmir: ${izmirList.length} gemi`);
+
+    res.json({
+      count: allVessels.length,
+      vessels: allVessels,
+      updatedAt: new Date().toISOString()
+    });
+  } catch(err) {
+    console.error('API hatası:', err.message);
+    res.status(500).json({ error: err.message });
+  }
 });
 
-app.get('/health', (req, res) => res.json({ status: 'ok', vessels: Object.keys(vessels).length }));
+app.get('/health', (req, res) => res.json({ status: 'ok' }));
 
 const PORT = process.env.PORT || 8000;
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Sunucu çalışıyor: ${PORT}`);
-  startAISStream();
 });
