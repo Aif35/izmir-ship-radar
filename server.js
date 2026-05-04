@@ -10,38 +10,32 @@ const API_KEY = process.env.AIS_API_KEY || '';
 
 const PORTS = [
   { name: 'Aliağa / Nemrut', keywords: [
-    'ALIAGA','ALIAĞA','ALIAGA PORT','ALIAGA ANCH','ALIAGA TERM',
-    'NEMRUT','NEMRUT BAY','NEMRUT KRF','NEMRUT ANCH','NEMRUT B',
-    'IZMIR ALIAGA','TR ALI','TRAL','ALIAG','TR ALIAGA',
-    'NEMRUT KORFEZI','NEMRUT BAY TUR','ALIAGATURKEY'
+    'ALIAGA','ALIAĞA','NEMRUT','NEMRUT BAY','NEMRUT ANCH',
+    'IZMIR ALIAGA','TR ALI','TRAL','ALIAG','NEMRUT B',
+    'NEMRUT BAY TUR','TR ALIAGA','PETKIM','PETRAS',
+    'TUPRAS','TÜPRAŞ','TUPRAS ALIAGA'
   ]},
   { name: 'İzmir', keywords: [
-    'IZMIR','İZMIR','IZMIR PORT','ALSANCAK','IZMIR ALSANCAK',
-    'IZMIR ANCH','IZMIR TUR','TR IZM','TRIZM','IZMIR TURKEY',
-    'IZMIR CONTAINER','IZMIR PETKIM','PETKIM','PETRAS',
-    'IZMIR INCIRALT','IZMIR CIGLI','CIGLI','INCIRALT'
-  ]},
-  { name: 'Çeşme', keywords: [
-    'CESME','ÇEŞME','CESME PORT','CESME TUR','TR CES',
-    'CESME ANCH','CESME MARINA','CESME TURKEY'
-  ]},
-  { name: 'Kuşadası', keywords: [
-    'KUSADASI','KUŞADASI','KUSADASI PORT','KUSADASI TUR',
-    'TR KUS','KUSADASI ANCH','KUSADASI TURKEY','KUSADAS'
-  ]},
-  { name: 'Bodrum', keywords: [
-    'BODRUM','BODRUM PORT','BODRUM TUR','TR BOD','BODRUM ANCH',
-    'BODRUM MARINA','BODRUM TURKEY','MILAS','MILAS BODRUM'
-  ]},
-  { name: 'Marmaris', keywords: [
-    'MARMARIS','MARMARIS PORT','MARMARIS TUR','TR MAR',
-    'MARMARIS ANCH','MARMARIS TURKEY'
+    'IZMIR','İZMIR','ALSANCAK','IZMIR PORT','IZMIR ALSANCAK',
+    'TR IZM','TRIZM','IZMIR TURKEY','IZMIR CONTAINER',
+    'IZMIR ANCH','IZMIR TUR'
   ]},
 ];
 
-const AEGEAN_BBOX = [[35.0, 25.0], [40.0, 29.5]];
+// Sadece Aliağa ve İzmir civarı — dar bounding box
+const AEGEAN_BBOX = [[37.5, 26.0], [39.5, 28.0]];
 
 let vessels = {};
+
+function isRelevantVessel(dest) {
+  if (!dest) return false;
+  const d = dest.toUpperCase().trim();
+  // Yat ve tekne filtresi — bunları atla
+  const skipWords = ['MARINA','YACHT','BODRUM','MARMARIS','CESME PORT MARINA',
+    'CESME MARINA','KUSADASI MARINA','ANTALYA','FETHIYE','GOCEK','KAS '];
+  if (skipWords.some(w => d.includes(w))) return false;
+  return PORTS.some(p => p.keywords.some(k => d.includes(k)));
+}
 
 function startAISStream() {
   const ws = new WebSocket('wss://stream.aisstream.io/v0/stream');
@@ -65,20 +59,29 @@ function startAISStream() {
       if (msg.MessageType === 'ShipStaticData') {
         const s = msg.Message?.ShipStaticData || {};
         const dest = (s.Destination || '').toUpperCase().trim();
-        if (!dest) return;
+        const shipType = s.Type || 0;
+
+        // Yat filtresi — tip 36 ve 37 pleasure craft, 30 fishing
+        if ([36, 37, 30].includes(shipType)) return;
+
         const matchedPort = PORTS.find(p => p.keywords.some(k => dest.includes(k)));
-        if (matchedPort) {
+
+        if (matchedPort && isRelevantVessel(dest)) {
           vessels[mmsi] = {
-            mmsi, name: meta.ShipName || s.Name || '—',
-            imo: s.ImoNumber || '—', destination: dest,
+            mmsi,
+            name: meta.ShipName || s.Name || '—',
+            imo: s.ImoNumber || '—',
+            destination: dest,
             matchedPort: matchedPort.name,
             eta: s.Eta ? `${s.Eta.Month}/${s.Eta.Day} ${s.Eta.Hour}:${String(s.Eta.Minute).padStart(2,'0')}` : '—',
-            type: s.Type || '—', callsign: s.CallSign || '—',
+            type: s.Type || '—',
+            callsign: s.CallSign || '—',
             draught: s.MaximumStaticDraught || '—',
-            lat: meta.latitude || '—', lon: meta.longitude || '—',
+            lat: meta.latitude || '—',
+            lon: meta.longitude || '—',
             lastSeen: new Date().toISOString(),
           };
-          console.log(`Yakalandı: ${vessels[mmsi].name} → ${dest} (${matchedPort.name})`);
+          console.log(`✅ Yakalandı: ${vessels[mmsi].name} → ${dest} (${matchedPort.name})`);
         }
       }
 
